@@ -5,8 +5,9 @@ use std::time::Instant;
 use anyhow::{bail, Context, Result};
 use byteorder::{LittleEndian, ReadBytesExt};
 use image::{imageops, ImageFormat};
+use rayon::prelude::*;
 
-use crate::bitstream::{NamHeader, StreamMode};
+use crate::bitstream::{BitstreamVersion, NamHeader, StreamMode};
 use crate::boundary::decode_boundary_stream;
 use crate::modes::*;
 
@@ -62,6 +63,10 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
     let total_frames = header.total_frames as usize;
     let qp = header.qp as i16;
     let has_bg = header.has_bg;
+
+    if header.version == BitstreamVersion::V8 {
+        return decode_v8_macroblock(&mut reader, w, h, total_frames, qp, has_bg, start_time);
+    }
 
     let mut stream = zstd::stream::read::Decoder::new(reader)
         .context("Failed to initialize Zstandard decompression stream")?;
@@ -251,9 +256,13 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
         StreamMode::Macroblock => {
             let grid_h = h / BLOCK_SIZE;
             let grid_w = w / BLOCK_SIZE;
-            let mut prev = vec![0i16; w * h];
+            let mut prev = vec![0u8; w * h];
+            let mut next_frame = vec![0u8; w * h];
             let mut bg_model = vec![0.0f32; w * h];
+            let mut bg_u8 = vec![0u8; w * h];
             let mut processed = vec![false; grid_h * grid_w];
+            let mut mode_data = Vec::new();
+            let mut payload_data = Vec::new();
             let mut frame_type_buf = [0u8; 1];
 
             loop {
@@ -270,16 +279,17 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                     let mut raw_pixels = vec![0u8; size];
                     stream.read_exact(&mut raw_pixels)?;
 
-                    for (i, &b) in raw_pixels.iter().enumerate().take(w * h) {
-                        prev[i] = b as i16;
-                        bg_model[i] = b as f32;
+                    let copy_len = (w * h).min(raw_pixels.len());
+                    prev[..copy_len].copy_from_slice(&raw_pixels[..copy_len]);
+                    bg_u8[..copy_len].copy_from_slice(&raw_pixels[..copy_len]);
+                    for i in 0..copy_len {
+                        bg_model[i] = raw_pixels[i] as f32;
                     }
 
-                    let out_frame: Vec<u8> = prev.iter().map(|&v| v.clamp(0, 255) as u8).collect();
-                    reconstructed_frames.push(out_frame);
+                    reconstructed_frames.push(prev.clone());
                 } else if frame_type == 1 {
                     // P-frame
-                    let mut next_frame = prev.clone();
+                    next_frame.copy_from_slice(&prev);
                     processed.fill(false);
                     let mut last_dy = 0i32;
                     let mut last_dx = 0i32;
@@ -288,10 +298,10 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                     let len_modes = stream.read_u32::<LittleEndian>()? as usize;
                     let len_payloads = stream.read_u32::<LittleEndian>()? as usize;
 
-                    let mut mode_data = vec![0u8; len_modes];
+                    mode_data.resize(len_modes, 0);
                     stream.read_exact(&mut mode_data)?;
 
-                    let mut payload_data = vec![0u8; len_payloads];
+                    payload_data.resize(len_payloads, 0);
                     stream.read_exact(&mut payload_data)?;
 
                     let mut mode_idx = 0usize;
@@ -350,21 +360,17 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
 
                             match current_mode {
                                 MODE_SOLID => {
-                                    let val = payload_data[pay_idx] as i16;
+                                    let val = payload_data[pay_idx];
                                     pay_idx += 1;
                                     for cy in y_min..y_max {
                                         let row_start = cy * w;
-                                        for cx in x_min..x_max {
-                                            next_frame[row_start + cx] = val;
-                                        }
+                                        next_frame[row_start + x_min..row_start + x_max].fill(val);
                                     }
                                 }
                                 MODE_BACKGROUND => {
                                     for cy in y_min..y_max {
-                                        let row_start = cy * w;
-                                        for cx in x_min..x_max {
-                                            next_frame[row_start + cx] = bg_model[row_start + cx] as i16;
-                                        }
+                                        let off = cy * w + x_min;
+                                        next_frame[off..off + bw].copy_from_slice(&bg_u8[off..off + bw]);
                                     }
                                 }
                                 MODE_MOTION => {
@@ -382,11 +388,9 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     let src_x = (x_min as i32 - dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
 
                                     for cy in 0..bh {
-                                        let dst_row = (y_min + cy) * w;
-                                        let src_row = (src_y + cy) * w;
-                                        for cx in 0..bw {
-                                            next_frame[dst_row + x_min + cx] = prev[src_row + src_x + cx];
-                                        }
+                                        let dst_off = (y_min + cy) * w + x_min;
+                                        let src_off = (src_y + cy) * w + src_x;
+                                        next_frame[dst_off..dst_off + bw].copy_from_slice(&prev[src_off..src_off + bw]);
                                     }
                                     last_dy = dy;
                                     last_dx = dx;
@@ -396,11 +400,9 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     let src_x = (x_min as i32 - last_dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
 
                                     for cy in 0..bh {
-                                        let dst_row = (y_min + cy) * w;
-                                        let src_row = (src_y + cy) * w;
-                                        for cx in 0..bw {
-                                            next_frame[dst_row + x_min + cx] = prev[src_row + src_x + cx];
-                                        }
+                                        let dst_off = (y_min + cy) * w + x_min;
+                                        let src_off = (src_y + cy) * w + src_x;
+                                        next_frame[dst_off..dst_off + bw].copy_from_slice(&prev[src_off..src_off + bw]);
                                     }
                                 }
                                 MODE_FADED_MOTION => {
@@ -419,11 +421,12 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     let src_x = (x_min as i32 - dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
 
                                     for cy in 0..bh {
-                                        let dst_row = (y_min + cy) * w;
-                                        let src_row = (src_y + cy) * w;
+                                        let dst_off = (y_min + cy) * w + x_min;
+                                        let src_off = (src_y + cy) * w + src_x;
+                                        let dst_row = &mut next_frame[dst_off..dst_off + bw];
+                                        let src_row = &prev[src_off..src_off + bw];
                                         for cx in 0..bw {
-                                            let val = prev[src_row + src_x + cx] + shift;
-                                            next_frame[dst_row + x_min + cx] = val.clamp(0, 255);
+                                            dst_row[cx] = (src_row[cx] as i16 + shift).clamp(0, 255) as u8;
                                         }
                                     }
                                     last_dy = dy;
@@ -443,9 +446,9 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     }
                                     let idct_block = dct.idct_low_4x4(&coeffs_4x4);
                                     for cy in 0..16 {
-                                        let dst_row = (y_min + cy) * w;
+                                        let dst_off = (y_min + cy) * w + x_min;
                                         for cx in 0..16 {
-                                            next_frame[dst_row + x_min + cx] = idct_block[cy][cx].clamp(0.0, 255.0).round() as i16;
+                                            next_frame[dst_off + cx] = idct_block[cy][cx].clamp(0.0, 255.0).round() as u8;
                                         }
                                     }
                                 }
@@ -463,18 +466,18 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     }
                                     let idct_block = dct.idct_mid_8x8(&coeffs_8x8);
                                     for cy in 0..16 {
-                                        let dst_row = (y_min + cy) * w;
+                                        let dst_off = (y_min + cy) * w + x_min;
                                         for cx in 0..16 {
-                                            next_frame[dst_row + x_min + cx] = idct_block[cy][cx].clamp(0.0, 255.0).round() as i16;
+                                            next_frame[dst_off + cx] = idct_block[cy][cx].clamp(0.0, 255.0).round() as u8;
                                         }
                                     }
                                 }
                                 MODE_FAST_DITHER => {
                                     let palette = [
-                                        payload_data[pay_idx] as i16,
-                                        payload_data[pay_idx + 1] as i16,
-                                        payload_data[pay_idx + 2] as i16,
-                                        payload_data[pay_idx + 3] as i16,
+                                        payload_data[pay_idx],
+                                        payload_data[pay_idx + 1],
+                                        payload_data[pay_idx + 2],
+                                        payload_data[pay_idx + 3],
                                     ];
                                     pay_idx += 4;
                                     let packed = &payload_data[pay_idx..pay_idx + 64];
@@ -484,11 +487,11 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     unpack_2bit_indices(packed, &mut unpacked);
 
                                     for cy in 0..16 {
-                                        let dst_row = (y_min + cy) * w;
+                                        let dst_off = (y_min + cy) * w + x_min;
                                         let p_row = cy * 16;
+                                        let dst_row = &mut next_frame[dst_off..dst_off + 16];
                                         for cx in 0..16 {
-                                            let idx = unpacked[p_row + cx] as usize;
-                                            next_frame[dst_row + x_min + cx] = palette[idx];
+                                            dst_row[cx] = palette[unpacked[p_row + cx] as usize];
                                         }
                                     }
                                 }
@@ -496,10 +499,10 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     let _num_colors = payload_data[pay_idx];
                                     pay_idx += 1;
                                     let palette = [
-                                        payload_data[pay_idx] as i16,
-                                        payload_data[pay_idx + 1] as i16,
-                                        payload_data[pay_idx + 2] as i16,
-                                        payload_data[pay_idx + 3] as i16,
+                                        payload_data[pay_idx],
+                                        payload_data[pay_idx + 1],
+                                        payload_data[pay_idx + 2],
+                                        payload_data[pay_idx + 3],
                                     ];
                                     pay_idx += 4;
                                     let packed = &payload_data[pay_idx..pay_idx + 64];
@@ -509,11 +512,11 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     unpack_2bit_indices(packed, &mut unpacked);
 
                                     for cy in 0..16 {
-                                        let dst_row = (y_min + cy) * w;
+                                        let dst_off = (y_min + cy) * w + x_min;
                                         let p_row = cy * 16;
+                                        let dst_row = &mut next_frame[dst_off..dst_off + 16];
                                         for cx in 0..16 {
-                                            let idx = unpacked[p_row + cx] as usize;
-                                            next_frame[dst_row + x_min + cx] = palette[idx];
+                                            dst_row[cx] = palette[unpacked[p_row + cx] as usize];
                                         }
                                     }
                                 }
@@ -533,18 +536,18 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                             let px = p_idx % 16;
                                             let delta = (values[i] as i16) - 128;
                                             let dst_idx = (y_min + py) * w + (x_min + px);
-                                            next_frame[dst_idx] = (next_frame[dst_idx] + delta * qp).clamp(0, 255);
+                                            next_frame[dst_idx] = (next_frame[dst_idx] as i16 + delta * qp).clamp(0, 255) as u8;
                                         }
                                     } else {
                                         let data = &payload_data[pay_idx..pay_idx + 256];
                                         pay_idx += 256;
                                         for py in 0..16 {
-                                            let dst_row = (y_min + py) * w;
+                                            let dst_off = (y_min + py) * w + x_min;
                                             let p_row = py * 16;
+                                            let dst_row = &mut next_frame[dst_off..dst_off + 16];
                                             for px in 0..16 {
                                                 let delta = (data[p_row + px] as i16) - 128;
-                                                let dst_idx = dst_row + (x_min + px);
-                                                next_frame[dst_idx] = (next_frame[dst_idx] + delta * qp).clamp(0, 255);
+                                                dst_row[px] = (dst_row[px] as i16 + delta * qp).clamp(0, 255) as u8;
                                             }
                                         }
                                     }
@@ -555,11 +558,9 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                                     pay_idx += len;
 
                                     for cy in 0..bh {
-                                        let dst_row = (y_min + cy) * w;
-                                        let src_row = cy * bw;
-                                        for cx in 0..bw {
-                                            next_frame[dst_row + x_min + cx] = raw[src_row + cx] as i16;
-                                        }
+                                        let dst_off = (y_min + cy) * w + x_min;
+                                        let src_off = cy * bw;
+                                        next_frame[dst_off..dst_off + bw].copy_from_slice(&raw[src_off..src_off + bw]);
                                     }
                                 }
                                 other => {
@@ -583,15 +584,16 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
                             let nf = next_frame[i];
                             let pf = prev[i];
                             let bg = bg_model[i];
-                            if (nf - pf).abs() < 2 && (nf as f32 - bg).abs() < 4.0 {
-                                bg_model[i] = 0.95 * bg + 0.05 * (nf as f32);
+                            if nf.abs_diff(pf) < 2 && (nf as f32 - bg).abs() < 4.0 {
+                                let updated = 0.95 * bg + 0.05 * (nf as f32);
+                                bg_model[i] = updated;
+                                bg_u8[i] = updated as u8;
                             }
                         }
                     }
 
-                    prev = next_frame;
-                    let out_frame: Vec<u8> = prev.iter().map(|&v| v.clamp(0, 255) as u8).collect();
-                    reconstructed_frames.push(out_frame);
+                    std::mem::swap(&mut prev, &mut next_frame);
+                    reconstructed_frames.push(prev.clone());
                 }
             }
         }
@@ -607,4 +609,512 @@ pub fn decode_file<P: AsRef<Path>>(encoded_path: P) -> Result<DecodedVideo> {
         frames: reconstructed_frames,
         dec_time_s,
     })
+}
+
+#[inline]
+fn read_v8_varint(buf: &[u8], idx: &mut usize) -> usize {
+    let b0 = buf[*idx] as usize;
+    *idx += 1;
+    if b0 < 128 {
+        b0
+    } else {
+        let b1 = buf[*idx] as usize;
+        *idx += 1;
+        (b0 & 0x7F) | (b1 << 7)
+    }
+}
+
+#[inline]
+fn read_v8_mv_component(buf: &[u8], idx: &mut usize) -> i32 {
+    let b0 = buf[*idx] as i8;
+    *idx += 1;
+    if b0 != -128 {
+        b0 as i32
+    } else {
+        let v = i16::from_le_bytes([buf[*idx], buf[*idx + 1]]);
+        *idx += 2;
+        v as i32
+    }
+}
+
+#[inline]
+fn apply_v8_spatial(
+    next_frame: &mut [u8],
+    w: usize,
+    x_min: usize,
+    y_min: usize,
+    qp: i16,
+    m1_nnz: &[u8],
+    nnz_idx: &mut usize,
+    m1_pos: &[u8],
+    pos_idx: &mut usize,
+    m1_val: &[u8],
+    val_idx: &mut usize,
+) {
+    let nnz = m1_nnz[*nnz_idx] as usize;
+    *nnz_idx += 1;
+
+    if nnz < 128 {
+        let mut cur_p = 0u8;
+        for k in 0..nnz {
+            let d = m1_pos[*pos_idx];
+            *pos_idx += 1;
+            cur_p = if k == 0 { d } else { cur_p + d };
+            let val = m1_val[*val_idx];
+            *val_idx += 1;
+            let py = (cur_p as usize) / 16;
+            let px = (cur_p as usize) % 16;
+            let delta = (val as i16) - 128;
+            let dst_idx = (y_min + py) * w + (x_min + px);
+            next_frame[dst_idx] = (next_frame[dst_idx] as i16 + delta * qp).clamp(0, 255) as u8;
+        }
+    } else {
+        for py in 0..16 {
+            let dst_off = (y_min + py) * w + x_min;
+            let dst_row = &mut next_frame[dst_off..dst_off + 16];
+            for px in 0..16 {
+                let delta = (m1_val[*val_idx] as i16) - 128;
+                *val_idx += 1;
+                dst_row[px] = (dst_row[px] as i16 + delta * qp).clamp(0, 255) as u8;
+            }
+        }
+    }
+}
+
+fn decode_v8_macroblock<R: Read>(
+    reader: &mut R,
+    w: usize,
+    h: usize,
+    total_frames: usize,
+    qp: i16,
+    has_bg: bool,
+    start_time: Instant,
+) -> Result<DecodedVideo> {
+    let mut raw_blobs = Vec::with_capacity(V8_STREAM_COUNT);
+    for _ in 0..V8_STREAM_COUNT {
+        let len = reader.read_u32::<LittleEndian>()? as usize;
+        let mut blob = vec![0u8; len];
+        if len > 0 {
+            reader.read_exact(&mut blob)?;
+        }
+        raw_blobs.push(blob);
+    }
+
+    let streams: Vec<Vec<u8>> = raw_blobs
+        .par_iter()
+        .map(|blob| -> Result<Vec<u8>> {
+            if blob.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut dec = zstd::stream::read::Decoder::new(&blob[..])
+                .context("Failed to initialize V8 Zstd decoder")?;
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out)?;
+            Ok(out)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let frame_types = &streams[0];
+    let iframes = &streams[1];
+    let modes = &streams[2];
+    let skip_var = &streams[3];
+    let m3_wh = &streams[4];
+    let m3_sub = &streams[5];
+    let mv_dy = &streams[6];
+    let mv_dx = &streams[7];
+    let mv_sh = &streams[8];
+    let m7_val = &streams[9];
+    let m12_pal = &streams[10];
+    let m12_idx = &streams[11];
+    let m15_pal = &streams[12];
+    let m15_idx = &streams[13];
+    let m1_nnz = &streams[14];
+    let m1_pos = &streams[15];
+    let m1_val = &streams[16];
+    let m2_raw = &streams[17];
+    let dct_coeffs = &streams[18];
+
+    let dct = DctEngine::new();
+    let grid_h = h / BLOCK_SIZE;
+    let grid_w = w / BLOCK_SIZE;
+    let frame_pixels = w * h;
+
+    let mut prev = vec![0u8; frame_pixels];
+    let mut next_frame = vec![0u8; frame_pixels];
+    let mut bg_model = vec![0.0f32; frame_pixels];
+    let mut bg_u8 = vec![0u8; frame_pixels];
+    let mut processed = vec![false; grid_h * grid_w];
+    let mut reconstructed_frames = Vec::with_capacity(total_frames);
+
+    let mut ifr_off = 0usize;
+    let mut mode_idx = 0usize;
+    let mut skip_idx = 0usize;
+    let mut m3_idx = 0usize;
+    let mut dy_idx = 0usize;
+    let mut dx_idx = 0usize;
+    let mut sh_idx = 0usize;
+    let mut m7_idx = 0usize;
+    let mut m12_p_idx = 0usize;
+    let mut m12_i_idx = 0usize;
+    let mut m15_p_idx = 0usize;
+    let mut m15_i_idx = 0usize;
+    let mut nnz_idx = 0usize;
+    let mut pos_idx = 0usize;
+    let mut val_idx = 0usize;
+    let mut m2_idx = 0usize;
+    let mut dct_idx = 0usize;
+
+    for &ft in frame_types {
+        if ft == 0 || ft == 2 {
+            let slice = &iframes[ifr_off..ifr_off + frame_pixels];
+            ifr_off += frame_pixels;
+            if ft == 2 {
+                decode_paeth_frame(slice, w, h, &mut prev);
+            } else {
+                prev.copy_from_slice(slice);
+            }
+            bg_u8.copy_from_slice(&prev);
+            for i in 0..frame_pixels {
+                bg_model[i] = prev[i] as f32;
+            }
+            reconstructed_frames.push(prev.clone());
+        } else if ft == 1 {
+            next_frame.copy_from_slice(&prev);
+            processed.fill(false);
+            let mut last_dy = 0i32;
+            let mut last_dx = 0i32;
+            let mut skip_remaining = 0usize;
+
+            for y_idx in 0..grid_h {
+                for x_idx in 0..grid_w {
+                    let g_idx = y_idx * grid_w + x_idx;
+                    if processed[g_idx] {
+                        continue;
+                    }
+                    if skip_remaining > 0 {
+                        skip_remaining -= 1;
+                        processed[g_idx] = true;
+                        continue;
+                    }
+
+                    let flag = modes[mode_idx];
+                    mode_idx += 1;
+
+                    if flag == MODE_SKIP {
+                        let run = read_v8_varint(skip_var, &mut skip_idx);
+                        skip_remaining = run - 1;
+                        processed[g_idx] = true;
+                        continue;
+                    }
+
+                    let y_min = y_idx * BLOCK_SIZE;
+                    let x_min = x_idx * BLOCK_SIZE;
+
+                    let (w_mult, h_mult, current_mode) = if flag == MODE_DYNAMIC_BOX {
+                        let wh = m3_wh[m3_idx];
+                        let sub = m3_sub[m3_idx];
+                        m3_idx += 1;
+                        (((wh >> 3) & 7) as usize + 1, (wh & 7) as usize + 1, sub)
+                    } else {
+                        (1usize, 1usize, flag)
+                    };
+
+                    let bh = h_mult * BLOCK_SIZE;
+                    let bw = w_mult * BLOCK_SIZE;
+                    let y_max = y_min + bh;
+                    let x_max = x_min + bw;
+
+                    match current_mode {
+                        MODE_SOLID => {
+                            let val = m7_val[m7_idx];
+                            m7_idx += 1;
+                            for cy in y_min..y_max {
+                                let row_start = cy * w;
+                                next_frame[row_start + x_min..row_start + x_max].fill(val);
+                            }
+                        }
+                        MODE_BACKGROUND => {
+                            for cy in y_min..y_max {
+                                let off = cy * w + x_min;
+                                next_frame[off..off + bw].copy_from_slice(&bg_u8[off..off + bw]);
+                            }
+                        }
+                        MODE_MOTION => {
+                            let dy = read_v8_mv_component(mv_dy, &mut dy_idx);
+                            let dx = read_v8_mv_component(mv_dx, &mut dx_idx);
+                            let src_y = (y_min as i32 - dy).clamp(0, (h.saturating_sub(bh)) as i32) as usize;
+                            let src_x = (x_min as i32 - dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
+                            for cy in 0..bh {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = (src_y + cy) * w + src_x;
+                                next_frame[dst_off..dst_off + bw].copy_from_slice(&prev[src_off..src_off + bw]);
+                            }
+                            last_dy = dy;
+                            last_dx = dx;
+                        }
+                        MODE_CACHED_MOTION => {
+                            let src_y = (y_min as i32 - last_dy).clamp(0, (h.saturating_sub(bh)) as i32) as usize;
+                            let src_x = (x_min as i32 - last_dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
+                            for cy in 0..bh {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = (src_y + cy) * w + src_x;
+                                next_frame[dst_off..dst_off + bw].copy_from_slice(&prev[src_off..src_off + bw]);
+                            }
+                        }
+                        MODE_FADED_MOTION => {
+                            let dy = read_v8_mv_component(mv_dy, &mut dy_idx);
+                            let dx = read_v8_mv_component(mv_dx, &mut dx_idx);
+                            let shift = mv_sh[sh_idx] as i8 as i16;
+                            sh_idx += 1;
+                            let src_y = (y_min as i32 - dy).clamp(0, (h.saturating_sub(bh)) as i32) as usize;
+                            let src_x = (x_min as i32 - dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
+                            for cy in 0..bh {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = (src_y + cy) * w + src_x;
+                                let dst_row = &mut next_frame[dst_off..dst_off + bw];
+                                let src_row = &prev[src_off..src_off + bw];
+                                for cx in 0..bw {
+                                    dst_row[cx] = (src_row[cx] as i16 + shift).clamp(0, 255) as u8;
+                                }
+                            }
+                            last_dy = dy;
+                            last_dx = dx;
+                        }
+                        MODE_CACHED_FADED_MOTION => {
+                            let shift = mv_sh[sh_idx] as i8 as i16;
+                            sh_idx += 1;
+                            let src_y = (y_min as i32 - last_dy).clamp(0, (h.saturating_sub(bh)) as i32) as usize;
+                            let src_x = (x_min as i32 - last_dx).clamp(0, (w.saturating_sub(bw)) as i32) as usize;
+                            for cy in 0..bh {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = (src_y + cy) * w + src_x;
+                                let dst_row = &mut next_frame[dst_off..dst_off + bw];
+                                let src_row = &prev[src_off..src_off + bw];
+                                for cx in 0..bw {
+                                    dst_row[cx] = (src_row[cx] as i16 + shift).clamp(0, 255) as u8;
+                                }
+                            }
+                        }
+                        MODE_DCT_LOW => {
+                            let mut coeffs_4x4 = [[0.0f32; 4]; 4];
+                            for i in 0..4 {
+                                for j in 0..4 {
+                                    let raw_u16 = u16::from_le_bytes([dct_coeffs[dct_idx], dct_coeffs[dct_idx + 1]]);
+                                    dct_idx += 2;
+                                    coeffs_4x4[i][j] = f16_to_f32(raw_u16);
+                                }
+                            }
+                            let idct_block = dct.idct_low_4x4(&coeffs_4x4);
+                            for cy in 0..16 {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                for cx in 0..16 {
+                                    next_frame[dst_off + cx] = idct_block[cy][cx].clamp(0.0, 255.0).round() as u8;
+                                }
+                            }
+                        }
+                        MODE_DCT_MID => {
+                            let mut coeffs_8x8 = [[0.0f32; 8]; 8];
+                            for i in 0..8 {
+                                for j in 0..8 {
+                                    let raw_u16 = u16::from_le_bytes([dct_coeffs[dct_idx], dct_coeffs[dct_idx + 1]]);
+                                    dct_idx += 2;
+                                    coeffs_8x8[i][j] = f16_to_f32(raw_u16);
+                                }
+                            }
+                            let idct_block = dct.idct_mid_8x8(&coeffs_8x8);
+                            for cy in 0..16 {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                for cx in 0..16 {
+                                    next_frame[dst_off + cx] = idct_block[cy][cx].clamp(0.0, 255.0).round() as u8;
+                                }
+                            }
+                        }
+                        MODE_FAST_DITHER => {
+                            let palette = [
+                                m15_pal[m15_p_idx],
+                                m15_pal[m15_p_idx + 1],
+                                m15_pal[m15_p_idx + 2],
+                                m15_pal[m15_p_idx + 3],
+                            ];
+                            m15_p_idx += 4;
+                            let packed = &m15_idx[m15_i_idx..m15_i_idx + 64];
+                            m15_i_idx += 64;
+                            let mut unpacked = [0u8; 256];
+                            unpack_2bit_indices(packed, &mut unpacked);
+                            for cy in 0..16 {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let p_row = cy * 16;
+                                let dst_row = &mut next_frame[dst_off..dst_off + 16];
+                                for cx in 0..16 {
+                                    dst_row[cx] = palette[unpacked[p_row + cx] as usize];
+                                }
+                            }
+                        }
+                        MODE_PALETTE => {
+                            let _num_colors = m12_pal[m12_p_idx];
+                            let palette = [
+                                m12_pal[m12_p_idx + 1],
+                                m12_pal[m12_p_idx + 2],
+                                m12_pal[m12_p_idx + 3],
+                                m12_pal[m12_p_idx + 4],
+                            ];
+                            m12_p_idx += 5;
+                            let packed = &m12_idx[m12_i_idx..m12_i_idx + 64];
+                            m12_i_idx += 64;
+                            let mut unpacked = [0u8; 256];
+                            unpack_2bit_indices(packed, &mut unpacked);
+                            for cy in 0..16 {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let p_row = cy * 16;
+                                let dst_row = &mut next_frame[dst_off..dst_off + 16];
+                                for cx in 0..16 {
+                                    dst_row[cx] = palette[unpacked[p_row + cx] as usize];
+                                }
+                            }
+                        }
+                        MODE_SPATIAL => {
+                            apply_v8_spatial(
+                                &mut next_frame, w, x_min, y_min, qp,
+                                m1_nnz, &mut nnz_idx, m1_pos, &mut pos_idx, m1_val, &mut val_idx,
+                            );
+                        }
+                        MODE_BG_SPATIAL => {
+                            for cy in 0..16 {
+                                let off = (y_min + cy) * w + x_min;
+                                next_frame[off..off + 16].copy_from_slice(&bg_u8[off..off + 16]);
+                            }
+                            apply_v8_spatial(
+                                &mut next_frame, w, x_min, y_min, qp,
+                                m1_nnz, &mut nnz_idx, m1_pos, &mut pos_idx, m1_val, &mut val_idx,
+                            );
+                        }
+                        MODE_MOTION_SPATIAL => {
+                            let dy = read_v8_mv_component(mv_dy, &mut dy_idx);
+                            let dx = read_v8_mv_component(mv_dx, &mut dx_idx);
+                            let src_y = (y_min as i32 - dy).clamp(0, (h.saturating_sub(16)) as i32) as usize;
+                            let src_x = (x_min as i32 - dx).clamp(0, (w.saturating_sub(16)) as i32) as usize;
+                            for cy in 0..16 {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = (src_y + cy) * w + src_x;
+                                next_frame[dst_off..dst_off + 16].copy_from_slice(&prev[src_off..src_off + 16]);
+                            }
+                            last_dy = dy;
+                            last_dx = dx;
+                            apply_v8_spatial(
+                                &mut next_frame, w, x_min, y_min, qp,
+                                m1_nnz, &mut nnz_idx, m1_pos, &mut pos_idx, m1_val, &mut val_idx,
+                            );
+                        }
+                        MODE_CACHED_MOTION_SPATIAL => {
+                            let src_y = (y_min as i32 - last_dy).clamp(0, (h.saturating_sub(16)) as i32) as usize;
+                            let src_x = (x_min as i32 - last_dx).clamp(0, (w.saturating_sub(16)) as i32) as usize;
+                            for cy in 0..16 {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = (src_y + cy) * w + src_x;
+                                next_frame[dst_off..dst_off + 16].copy_from_slice(&prev[src_off..src_off + 16]);
+                            }
+                            apply_v8_spatial(
+                                &mut next_frame, w, x_min, y_min, qp,
+                                m1_nnz, &mut nnz_idx, m1_pos, &mut pos_idx, m1_val, &mut val_idx,
+                            );
+                        }
+                        MODE_RAW => {
+                            let len = bh * bw;
+                            let raw = &m2_raw[m2_idx..m2_idx + len];
+                            m2_idx += len;
+                            for cy in 0..bh {
+                                let dst_off = (y_min + cy) * w + x_min;
+                                let src_off = cy * bw;
+                                next_frame[dst_off..dst_off + bw].copy_from_slice(&raw[src_off..src_off + bw]);
+                            }
+                        }
+                        other => {
+                            bail!("Unknown V8 macroblock mode encountered: {}", other);
+                        }
+                    }
+
+                    for dy in 0..h_mult {
+                        let row = (y_idx + dy) * grid_w;
+                        for dx in 0..w_mult {
+                            processed[row + x_idx + dx] = true;
+                        }
+                    }
+                }
+            }
+
+            if has_bg {
+                for i in 0..frame_pixels {
+                    let nf = next_frame[i];
+                    let pf = prev[i];
+                    let bg = bg_model[i];
+                    if nf.abs_diff(pf) < 2 && (nf as f32 - bg).abs() < 4.0 {
+                        let updated = 0.95 * bg + 0.05 * (nf as f32);
+                        bg_model[i] = updated;
+                        bg_u8[i] = updated.round() as u8;
+                    }
+                }
+            }
+
+            std::mem::swap(&mut prev, &mut next_frame);
+            reconstructed_frames.push(prev.clone());
+        } else {
+            bail!("Unknown V8 frame type: {}", ft);
+        }
+    }
+
+    let dec_time_s = start_time.elapsed().as_secs_f64();
+
+    Ok(DecodedVideo {
+        width: w,
+        height: h,
+        total_frames: reconstructed_frames.len(),
+        is_rgb: false,
+        frames: reconstructed_frames,
+        dec_time_s,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_v8_varint_and_mv_roundtrip() {
+        // Test varint boundary values <128 and >=128
+        let mut buf = Vec::new();
+        for &val in &[1usize, 127, 128, 300, 8040] {
+            if val < 128 {
+                buf.push(val as u8);
+            } else {
+                buf.push(((val & 0x7F) as u8) | 0x80);
+                buf.push((val >> 7) as u8);
+            }
+        }
+        let mut idx = 0;
+        assert_eq!(read_v8_varint(&buf, &mut idx), 1);
+        assert_eq!(read_v8_varint(&buf, &mut idx), 127);
+        assert_eq!(read_v8_varint(&buf, &mut idx), 128);
+        assert_eq!(read_v8_varint(&buf, &mut idx), 300);
+        assert_eq!(read_v8_varint(&buf, &mut idx), 8040);
+        assert_eq!(idx, buf.len());
+
+        // Test mv component encoding in [-127..127] and outside
+        let mut mv_buf = Vec::new();
+        for &mv in &[0i32, -127, 127, -128, 300, -512] {
+            if (-127..=127).contains(&mv) {
+                mv_buf.push(mv as i8 as u8);
+            } else {
+                mv_buf.push(-128i8 as u8);
+                mv_buf.extend_from_slice(&(mv as i16).to_le_bytes());
+            }
+        }
+        let mut m_idx = 0;
+        assert_eq!(read_v8_mv_component(&mv_buf, &mut m_idx), 0);
+        assert_eq!(read_v8_mv_component(&mv_buf, &mut m_idx), -127);
+        assert_eq!(read_v8_mv_component(&mv_buf, &mut m_idx), 127);
+        assert_eq!(read_v8_mv_component(&mv_buf, &mut m_idx), -128);
+        assert_eq!(read_v8_mv_component(&mv_buf, &mut m_idx), 300);
+        assert_eq!(read_v8_mv_component(&mv_buf, &mut m_idx), -512);
+        assert_eq!(m_idx, mv_buf.len());
+    }
 }

@@ -137,11 +137,11 @@ pub fn read_video_frames_grayscale<P: AsRef<Path>>(
 
     let frame_size = aligned_w * aligned_h;
     let mut frames = Vec::new();
-    let mut buf = vec![0u8; frame_size];
 
     loop {
+        let mut buf = vec![0u8; frame_size];
         match stdout.read_exact(&mut buf) {
-            Ok(()) => frames.push(buf.clone()),
+            Ok(()) => frames.push(buf),
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
             Err(e) => return Err(e.into()),
         }

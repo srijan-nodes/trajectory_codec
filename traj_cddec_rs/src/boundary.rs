@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use anyhow::{bail, Result};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
+use rayon::prelude::*;
 
 /// Flag bits for active constant effects on an object
 pub const EFFECT_TRANSLATION: u8 = 0x01; // Spatial translation (dx, dy)
@@ -622,10 +623,11 @@ impl BoundaryEngine {
     ) -> (Vec<u32>, Vec<(u32, ConstantEffects)>) {
         let w = self.width;
         let h = self.height;
-        let mut effect_updates = Vec::new();
-        let mut retired_ids = Vec::new();
 
-        for (obj_id, obj) in &mut self.active_objects {
+        let results: Vec<(u32, Option<ConstantEffects>)> = self
+            .active_objects
+            .par_iter_mut()
+            .map(|(&obj_id, obj)| {
             let bw = obj.width;
             let bh = obj.height;
 
@@ -644,23 +646,11 @@ impl BoundaryEngine {
 
             let active_points = &obj.active_points;
             if active_points.is_empty() {
-                retired_ids.push(*obj_id);
-                continue;
+                return (obj_id, None);
             }
 
             // Coarse search step for candidates
             let s_step: i16 = if search_radius > 8 { 2 } else { 1 };
-            let mut cand_offsets = Vec::with_capacity(256);
-            let mut sdy = -search_radius;
-            while sdy <= search_radius {
-                let mut sdx = -search_radius;
-                while sdx <= search_radius {
-                    cand_offsets.push((sdx, sdy));
-                    sdx += s_step;
-                }
-                sdy += s_step;
-            }
-
             let mut coarse_best_sdx = 0i16;
             let mut coarse_best_sdy = 0i16;
             let mut coarse_min_sad = i64::MAX;
@@ -668,72 +658,76 @@ impl BoundaryEngine {
             // Subsampling factor for fast coarse evaluation
             let p_step = if active_points.len() > 8000 { 4 } else if active_points.len() > 2000 { 2 } else { 1 };
 
-            for &(sdx, sdy) in &cand_offsets {
-                let cand_x = pred_center_x + sdx as i32;
-                let cand_y = pred_center_y + sdy as i32;
+            let mut sdy = -search_radius;
+            while sdy <= search_radius {
+                let mut sdx = -search_radius;
+                while sdx <= search_radius {
+                    let cand_x = pred_center_x + sdx as i32;
+                    let cand_y = pred_center_y + sdy as i32;
 
-                if cand_x + bw as i32 <= 0 || cand_x >= w as i32
-                    || cand_y + bh as i32 <= 0 || cand_y >= h as i32
-                {
-                    continue;
-                }
-
-                let mut sum_diff = 0i64;
-                let mut count = 0i64;
-
-                let mut i = 0;
-                while i < active_points.len() {
-                    let (px, py, _alpha, base_pix) = active_points[i];
-                    let gx = cand_x + px as i32;
-                    let gy = cand_y + py as i32;
-                    if gx >= 0 && gx < w as i32 && gy >= 0 && gy < h as i32 {
-                        let curr_pix = curr_frame[(gy as usize) * w + (gx as usize)] as i32;
-                        sum_diff += (curr_pix - base_pix as i32) as i64;
-                        count += 1;
+                    if cand_x + bw as i32 <= 0 || cand_x >= w as i32
+                        || cand_y + bh as i32 <= 0 || cand_y >= h as i32
+                    {
+                        sdx += s_step;
+                        continue;
                     }
-                    i += p_step;
-                }
 
-                if (count as usize) < (active_points.len() / p_step) / 2 {
-                    continue;
-                }
+                    let mut sum_diff = 0i64;
+                    let mut count = 0i64;
 
-                let est_luma = (sum_diff / count).clamp(-128, 127) as i8;
-
-                let mut cur_sad = 0i64;
-                let mut i = 0;
-                while i < active_points.len() {
-                    let (px, py, _alpha, base_pix) = active_points[i];
-                    let gx = cand_x + px as i32;
-                    let gy = cand_y + py as i32;
-                    if gx >= 0 && gx < w as i32 && gy >= 0 && gy < h as i32 {
-                        let curr_pix = curr_frame[(gy as usize) * w + (gx as usize)] as i32;
-                        let shifted = (base_pix as i32 + est_luma as i32).clamp(0, 255);
-                        cur_sad += (curr_pix - shifted).abs() as i64;
-                    } else {
-                        cur_sad += 255;
+                    let mut i = 0;
+                    while i < active_points.len() {
+                        let (px, py, _alpha, base_pix) = active_points[i];
+                        let gx = cand_x + px as i32;
+                        let gy = cand_y + py as i32;
+                        if gx >= 0 && gx < w as i32 && gy >= 0 && gy < h as i32 {
+                            let curr_pix = curr_frame[(gy as usize) * w + (gx as usize)] as i32;
+                            sum_diff += (curr_pix - base_pix as i32) as i64;
+                            count += 1;
+                        }
+                        i += p_step;
                     }
-                    i += p_step;
-                }
 
-                if cur_sad < coarse_min_sad {
-                    coarse_min_sad = cur_sad;
-                    coarse_best_sdx = sdx;
-                    coarse_best_sdy = sdy;
+                    if (count as usize) < (active_points.len() / p_step) / 2 {
+                        sdx += s_step;
+                        continue;
+                    }
+
+                    let est_luma = (sum_diff / count).clamp(-128, 127) as i8;
+
+                    let mut cur_sad = 0i64;
+                    let mut i = 0;
+                    while i < active_points.len() {
+                        let (px, py, _alpha, base_pix) = active_points[i];
+                        let gx = cand_x + px as i32;
+                        let gy = cand_y + py as i32;
+                        if gx >= 0 && gx < w as i32 && gy >= 0 && gy < h as i32 {
+                            let curr_pix = curr_frame[(gy as usize) * w + (gx as usize)] as i32;
+                            let shifted = (base_pix as i32 + est_luma as i32).clamp(0, 255);
+                            cur_sad += (curr_pix - shifted).abs() as i64;
+                        } else {
+                            cur_sad += 255;
+                        }
+                        i += p_step;
+                    }
+
+                    if cur_sad < coarse_min_sad {
+                        coarse_min_sad = cur_sad;
+                        coarse_best_sdx = sdx;
+                        coarse_best_sdy = sdy;
+                    }
+                    sdx += s_step;
                 }
+                sdy += s_step;
             }
 
             // Fine refinement window: check [-2..=2] around coarse best at full resolution to guarantee optimal alignment
-            let mut fine_candidates = Vec::with_capacity(25);
             for fdy in -2..=2 {
                 for fdx in -2..=2 {
-                    fine_candidates.push((coarse_best_sdx + fdx, coarse_best_sdy + fdy));
-                }
-            }
-
-            for (sdx, sdy) in fine_candidates {
-                let cand_x = pred_center_x + sdx as i32;
-                let cand_y = pred_center_y + sdy as i32;
+                    let sdx = coarse_best_sdx + fdx;
+                    let sdy = coarse_best_sdy + fdy;
+                    let cand_x = pred_center_x + sdx as i32;
+                    let cand_y = pred_center_y + sdy as i32;
 
                 if cand_x + bw as i32 <= 0 || cand_x >= w as i32
                     || cand_y + bh as i32 <= 0 || cand_y >= h as i32
@@ -819,6 +813,7 @@ impl BoundaryEngine {
                         best_count = count;
                     }
                 }
+                }
             }
 
             let mut avg_sad = if best_count > 0 { min_sad / best_count } else { 999 };
@@ -876,7 +871,7 @@ impl BoundaryEngine {
 
             // If match error exceeds confidence threshold or object has faded out completely, retire it
             if avg_sad > sad_limit || best_count < 20 || best_opacity <= 20 {
-                retired_ids.push(*obj_id);
+                (obj_id, None)
             } else {
                 let effects = ConstantEffects {
                     dx: best_dx,
@@ -892,7 +887,17 @@ impl BoundaryEngine {
                 obj.effects = effects;
                 obj.age += 1;
 
-                effect_updates.push((*obj_id, effects));
+                (obj_id, Some(effects))
+            }
+        })
+        .collect();
+
+        let mut effect_updates = Vec::new();
+        let mut retired_ids = Vec::new();
+        for (obj_id, maybe_eff) in results {
+            match maybe_eff {
+                Some(eff) => effect_updates.push((obj_id, eff)),
+                None => retired_ids.push(obj_id),
             }
         }
 
